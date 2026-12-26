@@ -68,6 +68,10 @@ public final class McBot extends JavaPlugin implements Listener, CommandExecutor
 
     /** 短期对话记忆：只有玩家直接跟它说话（被 @ 或 /ghost ask）才会用到。 */
     private final History history = new History();
+    private final RequestGate requestGate = new RequestGate();
+    private long settingsGeneration;
+    private boolean sharePlayerNames;
+    private boolean shareWorldName;
 
     /** 物品白名单（礼物/垃圾都由这里出，模型碰不到）。 */
     private final Rewards rewards = new Rewards();
@@ -230,6 +234,8 @@ public final class McBot extends JavaPlugin implements Listener, CommandExecutor
 
     @Override
     public void onDisable() {
+        settingsGeneration++;
+        requestGate.invalidateAll();
         if (loopTask != null) {
             loopTask.cancel();
             loopTask = null;
@@ -259,6 +265,8 @@ public final class McBot extends JavaPlugin implements Listener, CommandExecutor
             if (mood != null) {
                 mood.driftAll(moodDecayPerHour, moodNeutral, moodMax);
             }
+            long expiry = System.currentTimeMillis() - Math.max(replyCooldownSeconds, mentionCooldownSeconds) * 1000L;
+            lastReply.entrySet().removeIf(e -> e.getValue() <= expiry);
         }, 6000L, 6000L);
     }
 
@@ -286,7 +294,7 @@ public final class McBot extends JavaPlugin implements Listener, CommandExecutor
                 cfg.getDouble(section + "temperature", provider == AiClient.Provider.DEEPSEEK ? 1.35 : 1.0),
                 cfg.getInt(section + "max-tokens", provider == AiClient.Provider.DEEPSEEK ? 80 : 512),
                 cfg.getInt(section + "timeout-seconds", 25),
-                Math.max(1, cfg.getInt(section + "retries", 1) + 1),
+                Math.clamp(cfg.getInt(section + "retries", 1), 0, 2) + 1,
                 cfg.getBoolean(section + "thinking", false),
                 cfg.getBoolean(section + "send-temperature", provider == AiClient.Provider.DEEPSEEK),
                 cfg.getString(section + "token-parameter", ""),
@@ -297,6 +305,13 @@ public final class McBot extends JavaPlugin implements Listener, CommandExecutor
             usageCalls.set(0); usageHit.set(0); usageMiss.set(0); usageOut.set(0);
         }
         ai = next;
+        settingsGeneration++;
+        requestGate.invalidateAll();
+        requestGate.configure(cfg.getInt("ai.limits.requests-per-minute", 20),
+                cfg.getInt("ai.limits.requests-per-day", 500),
+                cfg.getInt("ai.limits.max-in-flight", 4));
+        sharePlayerNames = cfg.getBoolean("ai.privacy.share-player-names", false);
+        shareWorldName = cfg.getBoolean("ai.privacy.share-world-name", false);
         logUsage = cfg.getBoolean(section + "log-usage", false);
 
         // ---- 对话记忆 ----
@@ -333,7 +348,7 @@ public final class McBot extends JavaPlugin implements Listener, CommandExecutor
 
         soundsEnabled = cfg.getBoolean("actions.sounds.enabled", true);
         titlesEnabled = cfg.getBoolean("actions.titles.enabled", true);
-        commandsEnabled = cfg.getBoolean("actions.commands.enabled", true);
+        commandsEnabled = false; // Raw AI console commands are no longer supported.
         allowedSounds = cfg.getStringList("actions.sounds.allowed").stream()
                 .map(s -> s.toLowerCase(Locale.ROOT).trim()).collect(Collectors.toList());
         allowedCommands = cfg.getStringList("actions.commands.allowed").stream()
@@ -558,18 +573,29 @@ public final class McBot extends JavaPlugin implements Listener, CommandExecutor
         boolean conversational = trackAnger && id != null;
         List<History.Turn> remembered = conversational ? history.recall(id) : List.of();
         if (ai != null && ai.configured() && (forceAi || random.nextDouble() < aiChance)) {
-            String system = Brain.systemPrompt(this, allowedSounds, allowedCommands, moodInfo);
+            RequestGate.Ticket ticket = requestGate.acquire(id);
+            if (ticket == null) {
+                if (conversational && target.isOnline()) target.sendMessage("§7幽灵正在休息，请稍后再试。");
+                return;
+            }
+            AiClient client = ai;
+            String system = Brain.systemPrompt(this, allowedSounds, List.of(), moodInfo);
             String user = Brain.userPrompt(trigger, context(target));
-            ai.chat(system, user, History.toMessages(remembered)).whenComplete((result, error) -> {
+            client.chat(system, user, History.toMessages(remembered)).whenComplete((result, error) -> {
+                if (!isEnabled()) return;
+                try { Bukkit.getScheduler().runTask(this, () -> {
+                if (!requestGate.complete(ticket) || !isEnabled()) return;
+                if (id != null && (Bukkit.getPlayer(id) != target || !target.isOnline())) return;
+                if (conversational && !hasTalk(target)) return;
                 Brain.Reply reply;
                 if (error != null) {
-                    getLogger().warning(ai.provider() + " 调用失败: " + error.getMessage());
+                    getLogger().warning(client.provider() + " 调用失败: " + error.getClass().getSimpleName());
                     reply = Brain.local(lines, allowedSounds, random);
                     if (trackAnger) {
                         bump(target, fallbackDelta);
                     }
                 } else {
-                    noteUsage(result, trigger);
+                    noteUsage(result, "interaction");
                     reply = Brain.parse(result.content());
                     if (reply.say().isBlank()) {
                         Brain.Reply fallback = Brain.local(lines, allowedSounds, random);
@@ -585,6 +611,9 @@ public final class McBot extends JavaPlugin implements Listener, CommandExecutor
                     }
                 }
                 deliver(reply, target, quiet);
+                }); } catch (org.bukkit.plugin.IllegalPluginAccessException ignored) {
+                    // Plugin was disabled between the completion and scheduling.
+                }
             });
         } else {
             // 没配 API / 概率没命中：模型不在场，这时才用词表兜底
@@ -610,8 +639,8 @@ public final class McBot extends JavaPlugin implements Listener, CommandExecutor
     }
 
     private void deliver(Brain.Reply reply, Player target, boolean quiet) {
-        getServer().getScheduler().runTask(this, () -> {
-            if (!isEnabled()) {
+        if (!isEnabled()
+                    || (target != null && (!target.isOnline() || Bukkit.getPlayer(target.getUniqueId()) != target))) {
                 return;
             }
             Player online = target != null && target.isOnline() ? target : null;
@@ -630,7 +659,6 @@ public final class McBot extends JavaPlugin implements Listener, CommandExecutor
             if (!"none".equals(result) && !"denied".equals(result)) {
                 getLogger().info("动作: " + result + (online != null ? " -> " + online.getName() : ""));
             }
-        });
     }
 
     /** 累计一次调用的 token 用量；开了 log-usage 就顺手写一行控制台。 */
@@ -654,8 +682,9 @@ public final class McBot extends JavaPlugin implements Listener, CommandExecutor
         long time = target == null ? 0L : target.getWorld().getTime();
         String phase = time < 12300 ? "白天" : (time < 23850 ? "傍晚" : "夜晚");
         String weather = target != null && target.getWorld().hasStorm() ? "下雨" : "晴";
-        return "在线 " + names.size() + " 人（" + String.join("、", names) + "），"
-                + "世界 " + world + "，" + phase + "，" + weather;
+        return "在线 " + names.size() + " 人"
+                + (sharePlayerNames ? "（" + String.join("、", names) + "）" : "")
+                + "，" + (shareWorldName ? "世界 " + world + "，" : "") + phase + "，" + weather;
     }
 
     // ----------------------------------------------------------- 心情账本
@@ -706,8 +735,9 @@ public final class McBot extends JavaPlugin implements Listener, CommandExecutor
         }
         int span = retaliateMaxSeconds - retaliateMinSeconds + 1;
         long delay = (retaliateMinSeconds + random.nextInt(Math.max(1, span))) * 20L;
+        final long generation = settingsGeneration;
         getServer().getScheduler().runTaskLater(this, () -> {
-            if (!isEnabled()) {
+            if (!isEnabled() || generation != settingsGeneration || Bukkit.getPlayer(player.getUniqueId()) != player) {
                 return;
             }
             Player online = Bukkit.getPlayer(player.getUniqueId());
@@ -731,8 +761,16 @@ public final class McBot extends JavaPlugin implements Listener, CommandExecutor
     @SuppressWarnings("deprecation")
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onChat(AsyncPlayerChatEvent event) {
-        Player player = event.getPlayer();
+        UUID playerId = event.getPlayer().getUniqueId();
         String message = event.getMessage();
+        if (!isEnabled()) return;
+        try { Bukkit.getScheduler().runTask(this, () -> {
+            Player player = Bukkit.getPlayer(playerId);
+            if (player != null && player.isOnline() && hasTalk(player)) handleChat(player, message);
+        }); } catch (org.bukkit.plugin.IllegalPluginAccessException ignored) { }
+    }
+
+    private void handleChat(Player player, String message) {
         String lower = message.toLowerCase(Locale.ROOT);
 
         // 1) 被 @ 才回复：这是唯一会调用 API 的入口
@@ -746,7 +784,7 @@ public final class McBot extends JavaPlugin implements Listener, CommandExecutor
             }
             lastReply.put(player.getUniqueId(), now);
             // 心情怎么变交给模型的 SCORE 行；词表分只是模型不可用时的兜底
-            speak(player, player.getName() + " 用 @ 对你说了：" + message,
+            speak(player, (sharePlayerNames ? player.getName() : "玩家") + " 用 @ 对你说了：" + message,
                     false, true, true, fallbackDelta(message));
             return;
         }
@@ -756,7 +794,7 @@ public final class McBot extends JavaPlugin implements Listener, CommandExecutor
             guideUsed = true;
             guideWindowUntil = 0L;
             if (guideUseAi) {
-                speak(player, player.getName() + " 接话了：" + message, false, true);
+                speak(player, (sharePlayerNames ? player.getName() : "玩家") + " 接话了：" + message, false, true);
             } else {
                 Bukkit.broadcastMessage(colorize(colorPrefix + guideMessage));
             }
@@ -771,7 +809,8 @@ public final class McBot extends JavaPlugin implements Listener, CommandExecutor
     public void onQuit(PlayerQuitEvent event) {
         UUID id = event.getPlayer().getUniqueId();
         history.forget(id);
-        lastReply.remove(id);
+        requestGate.invalidate(id);
+        // Preserve cooldown until expiration; reconnecting does not reset it.
     }
 
     // -------------------------------------------------------- 苦力怕善后
@@ -834,7 +873,7 @@ public final class McBot extends JavaPlugin implements Listener, CommandExecutor
                 }
                 lastReply.put(player.getUniqueId(), now);
                 player.sendMessage(colorize("§8……它在听着"));
-                speak(player, player.getName() + " 对你说：" + text, true, true, true, fallbackDelta(text));
+                speak(player, (sharePlayerNames ? player.getName() : "玩家") + " 对你说：" + text, true, true, true, fallbackDelta(text));
             }
             case "poke" -> {
                 if (!hasAdmin(sender)) {
@@ -1060,8 +1099,7 @@ public final class McBot extends JavaPlugin implements Listener, CommandExecutor
                         + (lightningRealDamage ? "（真伤害" + (lightningLethal ? "·可致死" : "") + "）" : "（仅特效）")
                         + " · 苦力怕" + (creeperEnabled ? "开" : "关")
                         + (creeperBreakBlocks ? "（会炸方块）" : "（不炸方块）"));
-                sender.sendMessage("§7 音效 " + allowedSounds.size() + " 个；指令白名单（"
-                        + allowedCommands.size() + " 项）：" + String.join(", ", allowedCommands));
+                sender.sendMessage("§7 音效 " + allowedSounds.size() + " 个；原始控制台指令已禁用。AI 在途 " + requestGate.pending());
                 sender.sendMessage("§7 记忆：" + (history.enabled() ? "开" : "关")
                         + "（" + history.maxTurns() + " 轮 / 空闲 " + history.idleSeconds() + " 秒 / 上限 "
                         + history.maxTokens() + " token）  正在记 " + history.tracked() + " 人");
@@ -1082,21 +1120,31 @@ public final class McBot extends JavaPlugin implements Listener, CommandExecutor
                 String text = args.length > 1
                         ? String.join(" ", Arrays.copyOfRange(args, 1, args.length))
                         : "你好";
-                sender.sendMessage(colorize("§7正在测试 " + ai.provider() + " 连通性……"));
+                UUID id = sender instanceof Player player ? player.getUniqueId() : null;
+                RequestGate.Ticket ticket = requestGate.acquire(id);
+                if (ticket == null) {
+                    sender.sendMessage("§7当前已达到 AI 请求限额，请稍后再试。");
+                    return true;
+                }
+                AiClient client = ai;
+                sender.sendMessage(colorize("§7正在测试 " + client.provider() + " 连通性……"));
                 long started = System.currentTimeMillis();
-                getLogger().info("[测试] 开始调用 " + ai.provider() + "：" + text);
-                ai.chat(Brain.systemPrompt(this, allowedSounds, allowedCommands, moodOf(moodNeutral)),
+                client.chat(Brain.systemPrompt(this, allowedSounds, List.of(), moodOf(moodNeutral)),
                         Brain.userPrompt("管理员正在做连通性测试，对他说：" + text, "（测试场景）"))
                         .whenComplete((result, error) -> {
-                            long ms = System.currentTimeMillis() - started;
-                            if (error != null) {
-                                getLogger().warning("[测试] 调用失败（" + ms + "ms）：" + error);
-                            } else {
-                                noteUsage(result, text);
-                                getLogger().info("[测试] 调用成功（" + ms + "ms）："
-                                        + result.content().replace("\r", " ").replace("\n", " | ")
-                                        + "  [" + result.usageLine() + "]");
-                            }
+                            if (!isEnabled()) return;
+                            try { Bukkit.getScheduler().runTask(this, () -> {
+                                if (!requestGate.complete(ticket) || !isEnabled()) return;
+                                if (id != null && Bukkit.getPlayer(id) != sender) return;
+                                if (!hasAdmin(sender)) return;
+                                long ms = System.currentTimeMillis() - started;
+                                if (error != null) {
+                                    sender.sendMessage("§c[测试] 调用失败（" + ms + "ms）：" + error.getClass().getSimpleName());
+                                } else {
+                                    noteUsage(result, "admin-test");
+                                    sender.sendMessage("§a[测试] 调用成功（" + ms + "ms），" + result.usageLine());
+                                }
+                            }); } catch (org.bukkit.plugin.IllegalPluginAccessException ignored) { }
                         });
             }
             default -> sender.sendMessage(colorize("§c未知子命令。用法：/ghost "

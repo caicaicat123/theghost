@@ -124,22 +124,7 @@ public final class Actions {
                     return creeper(plugin, target, angerTier);
                 }
                 case "COMMAND" -> {
-                    if (!plugin.commandsEnabled()) {
-                        return "denied";
-                    }
-                    String command = value.startsWith("/") ? value.substring(1) : value;
-                    String head = command.split("\\s+")[0].toLowerCase(Locale.ROOT);
-                    String bare = head.contains(":") ? head.substring(head.indexOf(':') + 1) : head;
-                    if (HARD_BLOCKED.contains(head) || HARD_BLOCKED.contains(bare)
-                            || !plugin.allowedCommands().contains(bare)) {
-                        plugin.getLogger().warning("拦截了模型指令: " + command);
-                        return "command-blocked";
-                    }
-                    if (command.length() > 160) {
-                        return "command-too-long";
-                    }
-                    Bukkit.dispatchCommand(Bukkit.getConsoleSender(), command);
-                    return "command:" + head;
+                    return "command-blocked"; // Never execute model-supplied console strings.
                 }
                 default -> {
                     return "unknown:" + type;

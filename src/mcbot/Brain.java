@@ -123,11 +123,7 @@ public final class Brain {
             sb.append("  ACTION: SOUND <音效>，音效只能从这里选：").append(String.join(", ", allowedSounds)).append('\n');
             sb.append("  注意 SOUND 这个词不能省，正确写法例如：ACTION: SOUND ").append(allowedSounds.get(0)).append('\n');
         }
-        if (!allowedCommands.isEmpty()) {
-            sb.append("  ACTION: TITLE <文字>（在玩家屏幕中央闪一行字）\n");
-            sb.append("  ACTION: COMMAND <指令>，指令只能以这些词开头：")
-              .append(String.join(", ", allowedCommands)).append('\n');
-        }
+        sb.append("  ACTION: TITLE <文字>（仅在当前玩家屏幕中央显示文字）\n");
         if (caps.prank() && caps.gift() && mood.joyTier() >= caps.giftMinJoyTier()) {
             sb.append("  ACTION: GIFT（给他一份礼物，系统按心情替他挑，心情越好越值钱；"
                     + "不用你指定物品，也别写物品名）\n");

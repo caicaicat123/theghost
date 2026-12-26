@@ -11,8 +11,8 @@
 
 ## 安装
 
-1. 编译：`pwsh -NoProfile -File build.ps1`（首次先跑 `node tools\fetch-libs.cjs` 下载编译依赖）
-2. 把 `dist\theghost-1.8.0.jar` 放进服务器的 `plugins\` 目录
+1. 编译：`pwsh -NoProfile -File build.ps1`（Java 21 JDK + Python 3；依赖自动下载并核对 SHA-256）
+2. 把 `dist\theghost-1.8.1.jar` 放进服务器的 `plugins\` 目录
 3. 启动或重启服务器，会生成 `plugins\TheGhost\config.yml`
 4. 选择 `ai.provider`，填写对应 API Key 与模型，再 `/ghost reload`；旧配置无需修改，默认仍使用 `deepseek.api-key`。
 
@@ -80,7 +80,7 @@ Claude 的缓存写入 token 计入非命中，缓存读写价格可能不同。
 | `/ghost toggle` | `theghost.admin` | 暂停/恢复定时搞怪 |
 | `/ghost reload` | `theghost.admin` | 重载配置（改完 API Key / 物品表用这个；顺带清空对话记忆） |
 | `/ghost status` | 所有人 | 查看心情、档位、配额、豁免、记忆与累计 token 用量 |
-| `/ghost test [内容]` | `theghost.admin` | 直接打一次 API，结果写进控制台，用来排查连通性 |
+| `/ghost test [内容]` | `theghost.admin` | 直接打一次 API，只显示连通性、耗时与用量，不打印请求或响应文本 |
 
 玩家在聊天里 `@yl` 或 `@幽灵` 它才会回话。其余聊天它完全不看——这是省钱的关键。
 
@@ -184,10 +184,9 @@ Claude 的缓存写入 token 计入非命中，缓存读写价格可能不同。
 
 - `SOUND <音效>` — 只能在 `actions.sounds.allowed` 列表里选，模型不能自由发挥
 - `TITLE <文字>` — 在玩家屏幕中央闪一行字
-- `COMMAND <指令>` — 只能以 `actions.commands.allowed` 里的词开头
+- `COMMAND` — 1.8.1 起一律拒绝。旧配置无需删字段，无法重新启用原始控制台命令。
 
-**指令安全**：代码里有一层硬拦截（`Actions.HARD_BLOCKED`），无论配置怎么写，`op/deop/ban/kick/stop/tp/give/
-fill/setblock/summon/gamemode/reload/plugman/execute` 这类指令永远不会被执行。模型输出的指令还要过白名单。
+**指令安全**：模型只可请求明确类型的 Bukkit 动作，SOUND / TITLE 限当前目标，物品和捉弄遵守原有配置、豁免、冷却。不会执行模型生成的控制台字符串。
 
 **捉弄安全**：捉弄动作不受指令白名单影响（它们走代码而不是控制台），但要过三道闸——
 该玩家的记仇等级、动作的冷却、以及 `prank.*.enabled` 开关。等级不够时模型就算写了
@@ -195,8 +194,13 @@ fill/setblock/summon/gamemode/reload/plugman/execute` 这类指令永远不会�
 
 ## 调参与省钱
 
+- 新增 `ai.limits`：默认每分钟 20 次、滚动 24 小时 500 次、同时 4 个请求；每名玩家最多一个在途请求。管理员测试同样受全服限额。0 次表示禁用 AI 请求；进程重启重置计数，每次请求最多三次 HTTP 尝试。硬成本上限需在服务商后台另设。
+- 新增 `ai.privacy`：默认不发送在线玩家名称或世界名，仍会发送玩家主动交互文本及配置启用的近期历史。请在服务器告知玩家所选模型服务商；名称与世界名可由管理员显式开启。
+- 权限撤销、退出、插件重载后的迟到回复不会执行动作或写回会话。
+- 跨平台构建：`python3 tools/build.py --test`（Windows 使用 `python` 或 `./build.ps1 -Test`）。固定依赖哈希，输出 JAR 和 SHA-256。
+
 - `bot.ai-chance`（默认 0.35）：**只影响公屏自言自语**——走 AI 的比例，其余用本地台词。
-  设成 0 就是公屏完全免费。被 @ 或 `/ghost ask` 时一定走 API，不受这个值影响。
+  设成 0 就是公屏完全免费。被 @ 或 `/ghost ask` 时不受此概率影响，但仍必须有 theghost.talk 权限且通过请求限额。
 - `mention.triggers`：能唤起它的 @ 词，默认 `@yl` 和 `@幽灵`。
 - `guide.use-ai`：引导那句话是否也用 AI 生成，默认 false（固定文案，不花钱）。
 - `deepseek.max-tokens`（默认 **80**）：单次回复上限。回复本体（一句话 + `ACTION` + `SCORE`）约 60 token，

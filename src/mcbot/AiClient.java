@@ -211,7 +211,7 @@ public class AiClient {
         return http.sendAsync(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8))
                 .thenApply(response -> {
                     if (response.statusCode() != 200) {
-                        throw new IllegalStateException("HTTP " + response.statusCode() + " " + shorten(response.body().replace(apiKey, "[REDACTED]")));
+                        throw new IllegalStateException("HTTP " + response.statusCode() + " (provider response omitted)");
                     }
                     Result result = provider == Provider.ANTHROPIC ? extractAnthropic(response.body()) : extract(response.body());
                     // 部分 MiniMax 模型将思考内容放在 content 内，不能送入游戏或历史。

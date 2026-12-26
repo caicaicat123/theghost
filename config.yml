@@ -3,6 +3,15 @@
 ai:
   # 见 README 的服务商表；模型名和地区地址以控制台为准
   provider: deepseek
+  # 请求次数为对话请求数；每次最多 3 个 HTTP 尝试；进程重启会重置计数。
+  limits:
+    requests-per-minute: 20
+    requests-per-day: 500
+    max-in-flight: 4
+  privacy:
+    # 默认只发送人数、昼夜、天气与主动对话内容，不发送其他玩家名单或世界名。
+    share-player-names: false
+    share-world-name: false
   providers:
     # OpenAI
     openai:
@@ -521,8 +530,8 @@ actions:
   titles:
     enabled: true
   commands:
-    # 允许 AI 执行控制台指令（危险指令在代码里还有一层硬拦截）
-    enabled: true
+    # 兼容旧配置保留字段；1.8.1 起模型原始 COMMAND 始终拒绝执行。
+    enabled: false
     # 只放"表现类"：能出声、能写字、能改时间天气。
     # 不要在这里加 give / loot / item / xp / effect / enchant / summon 这类——
     # 它们要么能刷物品、要么能改 NBT、要么能白给经验，等于把经济送出去；
